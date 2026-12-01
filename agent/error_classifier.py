@@ -1246,14 +1246,18 @@ def _status_429(c: _Ctx) -> Verdict:
     # A structured billing code is decisive: LiteLLM stamps
     # ``terminal_quota_exhausted`` (a hard cap, not throttling) on 429s, and
     # this handler always returns, so _by_error_code never sees the code.
-    # EXCEPT ``insufficient_quota`` on a 429: OpenAI-compatible Chinese
-    # providers (DashScope/Bailian token-plan) stamp it on plain usage-window
-    # caps while the monthly pool is far from drained (#159948) — the same
+    # OpenAI-compatible providers also carry the semantic type in the body's
+    # ``type`` field (top-level or under ``error``), which ``c.code`` never
+    # sees. EXCEPT ``insufficient_quota`` on a 429: Chinese compatible-mode
+    # providers (DashScope/Bailian token-plan, #159948) stamp it on plain
+    # usage-window caps while the monthly pool is far from drained — the same
     # minute's concurrent turns trip the window, the primary recovers in
     # minutes, and billing would skip every retry and switch models
-    # instantly. Treat that one code as rate limit; hard caps keep billing.
-    if c.code in _BILLING_ERROR_CODES:
-        if c.code == "insufficient_quota":
+    # instantly. Treat that one type as rate limit; hard caps keep billing.
+    err = _error_obj(c.body)
+    body_type = str(err.get("type") or c.body.get("type") or "") if c.body else ""
+    if c.code in _BILLING_ERROR_CODES or body_type in _BILLING_ERROR_CODES:
+        if "insufficient_quota" in (c.code, body_type):
             reset = _rate_limit_reset_seconds(c.msg, c.body, c.headers)
             if reset:
                 return _v(_R.rate_limit, **_ROTATE_FALLBACK, error_context={"reset_at": time.time() + reset})

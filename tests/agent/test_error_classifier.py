@@ -2177,6 +2177,17 @@ class Test429InsufficientQuotaWindow:
         assert result.reason == FailoverReason.rate_limit
         assert result.retryable is True
 
+    def test_429_insufficient_quota_toplevel_type(self):
+        """Upstream wire shape (#159948): ``type`` sits at the body's top level."""
+        e = MockAPIError(
+            "Allocated quota exceeded, please increase your quota limit.",
+            status_code=429,
+            body={"type": "insufficient_quota", "message": "Allocated quota exceeded"},
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
+
     def test_429_hard_quota_cap_stays_billing(self):
         """LiteLLM's ``terminal_quota_exhausted`` stamped on a 429 remains billing."""
         e = MockAPIError(
