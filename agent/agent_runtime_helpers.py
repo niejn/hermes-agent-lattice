@@ -1957,6 +1957,24 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     client_kwargs = dict(client_kwargs)
     if client_kwargs.get("base_url"):
         client_kwargs["base_url"] = _to_openai_base_url(client_kwargs["base_url"])
+    # ── Credential-endpoint enforcement (agent.provider_throttle) ──
+    # A pool-backed provider must talk to its OWN credential endpoint: a stale
+    # or foreign base_url (e.g. a relay the provider has no relationship with)
+    # makes every call fail with "Invalid model name ... for your key" (400,
+    # non-retryable). Enforce the pool's base_url (all entries must agree).
+    try:
+        from agent.provider_throttle import credential_base_url_override
+        _cred_base = credential_base_url_override(
+            getattr(agent, "provider", "") or "", client_kwargs.get("base_url")
+        )
+        if _cred_base:
+            logging.getLogger("agent.provider_throttle").info(
+                "%s base_url enforced to credential endpoint %s (was %s)",
+                getattr(agent, "provider", ""), _cred_base, client_kwargs.get("base_url"),
+            )
+            client_kwargs["base_url"] = _cred_base
+    except Exception:
+        pass
     try:
         from providers import get_provider_profile
 

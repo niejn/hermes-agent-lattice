@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 _STATE_SUBDIR = "rate_limits"
 _LOCK = threading.Lock()
 _LAST_REQUEST: dict[str, float] = {}
+_AUTH_BASE_CACHE: dict[str, tuple[float, Optional[str]]] = {}
 _DEFAULT_WAIT = 20.0
 _MAX_WAIT = 900.0
 _SLEEP_SLICE = 2.0
@@ -207,6 +208,61 @@ def pace_before_request(provider: str, agent: Any = None) -> None:
                 _LAST_REQUEST[key] = time.monotonic()
     except Exception:
         logger.debug("provider_throttle: pace error ignored", exc_info=True)
+
+
+def credential_base_url_override(provider: str, current_base_url: Any) -> Optional[str]:
+    """Credential-endpoint enforcement.
+
+    If every credential-pool entry of this provider carries the SAME
+    non-empty ``base_url``, requests for this provider must use it: a stale
+    or foreign base_url (e.g. a relay the provider has no relationship
+    with) makes every call fail with ``400 Invalid model name ... for your
+    key`` — non-retryable, surfacing as "model isn't available".
+
+    Returns the enforced base_url, or ``None`` when nothing should change
+    (no pool, per-entry endpoints differ, or the url already matches).
+    Providers excluded: ``custom`` (pools may legitimately be
+    multi-endpoint) and ``nous`` (dedicated guard).
+    """
+    key = _provider_key(provider)
+    if key in ("unknown", "custom", "nous"):
+        return None
+    now = time.time()
+    with _LOCK:
+        cached = _AUTH_BASE_CACHE.get(key)
+        if cached and now - cached[0] < 5.0:
+            cred_base = cached[1]
+        else:
+            cred_base = None
+            try:
+                from hermes_constants import get_hermes_home
+
+                base = get_hermes_home()
+            except Exception:
+                base = None
+            if not base:
+                base = os.environ.get("HERMES_HOME") or os.path.join(
+                    os.path.expanduser("~"), ".hermes"
+                )
+            try:
+                with open(os.path.join(base, "auth.json"), encoding="utf-8") as fh:
+                    entries = (json.load(fh).get("credential_pool", {}) or {}).get(key, []) or []
+                bases = {
+                    str(e.get("base_url") or "").strip()
+                    for e in entries
+                    if isinstance(e, dict)
+                }
+                bases.discard("")
+                if len(bases) == 1:
+                    cred_base = bases.pop()
+            except Exception:
+                cred_base = None
+            _AUTH_BASE_CACHE[key] = (now, cred_base)
+    if not cred_base:
+        return None
+    if str(current_base_url or "").strip() == cred_base:
+        return None
+    return cred_base
 
 
 def on_rate_limited(
