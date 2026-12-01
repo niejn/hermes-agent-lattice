@@ -2159,3 +2159,41 @@ class TestStreamingRenderFormatError:
         e = MockAPIError("Error rendering prompt with jinja template: ...", status_code=500)
         result = classify_api_error(e, provider="lm-studio", model="x")
         assert result.reason != FailoverReason.format_error
+
+
+class Test429InsufficientQuotaWindow:
+    """#159948: compatible-mode ``insufficient_quota`` stamped on a 429 is a
+    usage-window cap, not a terminal billing wall — the retry ladder must run
+    instead of skipping straight to a model switch."""
+
+    def test_429_insufficient_quota_is_rate_limit(self):
+        e = MockAPIError(
+            "Allocated quota exceeded, please increase your quota limit. For details, see: "
+            "https://help.example.com/error-code#token-limit",
+            status_code=429,
+            body={"error": {"type": "insufficient_quota", "message": "Allocated quota exceeded"}},
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
+
+    def test_429_hard_quota_cap_stays_billing(self):
+        """LiteLLM's ``terminal_quota_exhausted`` stamped on a 429 remains billing."""
+        e = MockAPIError(
+            "monthly cap reached",
+            status_code=429,
+            body={"error": {"type": "terminal_quota_exhausted", "message": "hard billing limit"}},
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.billing
+        assert result.retryable is False
+
+    def test_402_insufficient_quota_stays_billing(self):
+        """A real payment-wall 402 keeps billing — only the 429 shape is re-routed."""
+        e = MockAPIError(
+            "insufficient_quota: You exceeded your current quota",
+            status_code=402,
+            body={"error": {"type": "insufficient_quota", "message": "You exceeded your current quota"}},
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.billing

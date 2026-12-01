@@ -1246,7 +1246,18 @@ def _status_429(c: _Ctx) -> Verdict:
     # A structured billing code is decisive: LiteLLM stamps
     # ``terminal_quota_exhausted`` (a hard cap, not throttling) on 429s, and
     # this handler always returns, so _by_error_code never sees the code.
+    # EXCEPT ``insufficient_quota`` on a 429: OpenAI-compatible Chinese
+    # providers (DashScope/Bailian token-plan) stamp it on plain usage-window
+    # caps while the monthly pool is far from drained (#159948) — the same
+    # minute's concurrent turns trip the window, the primary recovers in
+    # minutes, and billing would skip every retry and switch models
+    # instantly. Treat that one code as rate limit; hard caps keep billing.
     if c.code in _BILLING_ERROR_CODES:
+        if c.code == "insufficient_quota":
+            reset = _rate_limit_reset_seconds(c.msg, c.body, c.headers)
+            if reset:
+                return _v(_R.rate_limit, **_ROTATE_FALLBACK, error_context={"reset_at": time.time() + reset})
+            return _V_RATE_LIMIT
         return _V_BILLING
     # Z.AI/Zhipu reuse 429 for server-wide overload: back off on the same
     # key instead of burning the pool (#14038).
