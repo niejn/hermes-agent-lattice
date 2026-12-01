@@ -32,6 +32,8 @@ Env knobs:
   HERMES_429_MAX_WAIT          single sleep pass cap (default 900s)
   HERMES_429_TOTAL_MAX         total wait budget per retry loop (default
                                3600s; enforced by the caller hook)
+  HERMES_429_WINDOW_MAX        skip waiting when the true reset exceeds this
+                               (0/unset = always wait-and-resume)
   HERMES_429_WAIT=0            escape hatch: disables auto-wait entirely
 
 Nothing here raises: the call path must never fail because of the guard.
@@ -42,8 +44,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 logger = logging.getLogger(__name__)
@@ -55,6 +59,22 @@ _AUTH_BASE_CACHE: dict[str, tuple[float, Optional[str]]] = {}
 _DEFAULT_WAIT = 20.0
 _MAX_WAIT = 900.0
 _SLEEP_SLICE = 2.0
+# ── Borrowed upstream pieces (all MIT, NousResearch/hermes-agent) ──────────
+# PR #147130: Zhipu/bigmodel writes quota-window resets as a Beijing-time
+# (UTC+8) wall clock inside the error message — "[1310][...您的限额将在
+# 2026-10-14 21:16:13 重置。]" — with no Retry-After header and no seconds
+# field anywhere else.
+_ZH_RESET_RE = re.compile(
+    r"将在\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})\s*重置"
+)
+# PR #159603: Z.AI Coding Plan / bigmodel 13xx error-code taxonomy. 1302
+# ("Rate limit reached for requests" — the plan's short request-frequency
+# window, sends no Retry-After) and 1305 ("temporarily overloaded") ride out
+# with a longer wait; 1308/1310 (quota) and 1313 (fair-use) are NOT waitable
+# — waiting does not refill a quota, so fail fast instead of holding the turn.
+_ZAI_QUOTA_CODES = frozenset({"1308", "1310", "1313"})
+_ZAI_WAIT_CODES = frozenset({"1302", "1305"})
+_ZAI_WAIT_DEFAULT_S = 30.0
 # Providers whose pools may legitimately span multiple endpoints, or that
 # ship a dedicated guard: credential-endpoint enforcement never applies.
 _ENFORCE_EXCLUDED = frozenset({"unknown", "custom", "nous"})
@@ -101,11 +121,40 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _rpm_cap(provider: str) -> float:
-    """Requests-per-minute cap for this provider (0 = no proactive pacing)."""
+    """Requests-per-minute cap for this provider (0 = no proactive pacing).
+    Invalid or negative values disable; > 3600 clamps to 3600 (normalization
+    borrowed from PR #14029)."""
     per = _env_float(f"HERMES_RATE_RPM_{_provider_key(provider).upper()}", 0.0)
-    if per > 0:
-        return per
-    return _env_float("HERMES_RATE_RPM", 0.0)
+    if per <= 0:
+        per = _env_float("HERMES_RATE_RPM", 0.0)
+    if per <= 0:
+        return 0.0
+    return min(per, 3600.0)
+
+
+def _zai_code_from_text(text: str) -> Optional[str]:
+    """Extract a Z.AI/bigmodel 13xx error code from an error string.
+
+    Handles the two shapes seen in the wild: JSON body ``"code": "1302"`` and
+    bigmodel's bracketed ``[1310][数据缓存失败...]`` prefix.
+    """
+    if not text:
+        return None
+    low = text.lower()
+    m = re.search(r'code["\s:=>]+0*"?(13\d{2})"?', low) or re.search(r"\[(13\d{2})\]", low)
+    return m.group(1) if m else None
+
+
+def _context_text(error_context: Optional[Mapping[str, Any]]) -> str:
+    """Flatten an error_context mapping to one searchable string."""
+    if not error_context:
+        return ""
+    try:
+        return " ".join(
+            str(v) for v in error_context.values() if isinstance(v, (str, int, float))
+        )
+    except Exception:
+        return ""
 
 
 def _parse_reset_seconds(
@@ -145,6 +194,18 @@ def _parse_reset_seconds(
                 return max(0.0, val)
             except (TypeError, ValueError):
                 continue
+    # Borrowed from PR #147130: Zhipu writes Beijing-time resets inside the
+    # message text ("...将在 2026-10-14 21:16:13 重置") with no usable header.
+    zh_text = _context_text(error_context)
+    if zh_text:
+        m = _ZH_RESET_RE.search(zh_text)
+        if m:
+            try:
+                y, mo, d, h, mi, s = (int(g) for g in m.groups())
+                dt = datetime(y, mo, d, h, mi, s, tzinfo=timezone(timedelta(hours=8)))
+                return max(0.0, dt.timestamp() - time.time())
+            except (ValueError, OverflowError):
+                pass
     return None
 
 
@@ -158,6 +219,7 @@ def record_rate_limit(
     provider: str,
     headers: Optional[Mapping[str, Any]] = None,
     error_context: Optional[Mapping[str, Any]] = None,
+    default_wait: Optional[float] = None,
 ) -> float:
     """Record a 429 for this provider and return its TRUE reset wait.
 
@@ -166,7 +228,9 @@ def record_rate_limit(
     """
     wait = _parse_reset_seconds(headers, error_context)
     if wait is None:
-        wait = _env_float("HERMES_429_DEFAULT_WAIT", _DEFAULT_WAIT)
+        wait = default_wait if default_wait is not None else _env_float(
+            "HERMES_429_DEFAULT_WAIT", _DEFAULT_WAIT
+        )
     payload = {
         "provider": _provider_key(provider),
         "until": time.time() + wait,
@@ -187,14 +251,39 @@ def record_rate_limit(
 
 
 def cooldown_remaining(provider: str) -> float:
-    """Seconds until the shared cooldown for this provider expires (0 = clear)."""
+    """Seconds until the shared cooldown for this provider expires (0 = clear).
+
+    State files whose cooldown expired more than a day ago are deleted on
+    read (borrowed from PR #14029) so `rate_limits/` does not accumulate
+    garbage forever.
+    """
+    path = _state_path(provider)
     try:
-        with open(_state_path(provider), encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             payload = json.load(fh)
-        remaining = float(payload.get("until", 0)) - time.time()
+        until = float(payload.get("until", 0))
+        remaining = until - time.time()
+        if remaining <= 0 and time.time() - until > 86400.0:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         return max(0.0, remaining)
     except Exception:
         return 0.0
+
+
+def format_remaining(seconds: float) -> str:
+    """Human-readable duration (borrowed from PR #14029)."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        m, sec = divmod(s, 60)
+        return f"{m}m {sec}s" if sec else f"{m}m"
+    h, remainder = divmod(s, 3600)
+    m = remainder // 60
+    return f"{h}h {m}m" if m else f"{h}h"
 
 
 def _interruptible_sleep(seconds: float, agent: Any = None) -> float:
@@ -313,30 +402,58 @@ def on_rate_limited(
     agent: Any = None,
     headers: Optional[Mapping[str, Any]] = None,
     error_context: Optional[Mapping[str, Any]] = None,
+    error_text: Optional[str] = None,
 ) -> Optional[float]:
-    """Record a 429 and sleep out the wait (interruptible).
+    """Record a 429 and sleep out the wait (interruptible, cap-sized passes).
 
-    Returns the seconds actually waited, or ``None`` when nothing was
-    waited (interrupted / disabled) so the caller can fall through to the
-    normal recovery path.
+    Returns the seconds actually waited, or ``None`` when nothing should be
+    waited (interrupted / disabled / quota-classified / reset beyond
+    ``HERMES_429_WINDOW_MAX``) so the caller can fall through to the normal
+    recovery path.
     """
     try:
         if os.environ.get("HERMES_429_WAIT", "1").strip().lower() in {"0", "false", "off"}:
             return None
         key = _provider_key(provider)
-        true_wait = record_rate_limit(key, headers=headers, error_context=error_context)
+        # PR #159603 borrow: Z.AI/bigmodel 13xx taxonomy. Quota/fair-use
+        # 429s are not waitable — waiting does not refill a quota.
+        text = error_text or _context_text(error_context)
+        zai_code = _zai_code_from_text(text)
+        if zai_code in _ZAI_QUOTA_CODES:
+            logger.info(
+                "provider_throttle: %s quota 429 (code %s) — not waitable, failing fast",
+                key, zai_code,
+            )
+            return None
+        # PR #159603 borrow: code 1302/1305 carry no Retry-After; the plain
+        # 20s default keeps landing inside the window, so wait 30s instead.
+        default_wait = _ZAI_WAIT_DEFAULT_S if zai_code in _ZAI_WAIT_CODES else None
+        true_wait = record_rate_limit(
+            key, headers=headers, error_context=error_context,
+            default_wait=default_wait,
+        )
+        # Idea from PR #147130: a usage-window reset longer than
+        # HERMES_429_WINDOW_MAX cannot honestly be ridden out mid-turn
+        # (0 / unset = keep the current wait-and-resume behaviour).
+        window_max = _env_float("HERMES_429_WINDOW_MAX", 0.0)
+        if window_max > 0 and true_wait > window_max:
+            logger.info(
+                "provider_throttle: %s reset %.0fs beyond HERMES_429_WINDOW_MAX %.0fs — not riding it out",
+                key, true_wait, window_max,
+            )
+            return None
         sleep_cap = _env_float("HERMES_429_MAX_WAIT", _MAX_WAIT)
         budget = 2.0 * sleep_cap  # bounded passes; the caller hook owns the
         # per-retry-loop total budget (HERMES_429_TOTAL_MAX).
         logger.info(
-            "provider_throttle: %s rate limited — true reset %.0fs, waiting (pass cap %.0fs)",
-            key, true_wait, sleep_cap,
+            "provider_throttle: %s rate limited (code %s) — true reset %s, waiting (pass cap %.0fs)",
+            key, zai_code or "-", format_remaining(true_wait), sleep_cap,
         )
         if agent is not None:
             try:
                 agent._buffer_status(
-                    f"⏳ Provider rate limited ({key}) — waiting up to "
-                    f"{min(true_wait, sleep_cap):.0f}s, will retry automatically..."
+                    f"⏳ Provider rate limited ({key}) — waiting "
+                    f"{format_remaining(min(true_wait, sleep_cap))}, will retry automatically..."
                 )
             except Exception:
                 pass

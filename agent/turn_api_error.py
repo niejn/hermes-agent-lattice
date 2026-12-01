@@ -174,6 +174,7 @@ def handle_api_error(
                 _pt_waited = _pt_on_rate_limited(
                     getattr(agent, "provider", "") or "", agent=agent,
                     headers=_pt_hdrs, error_context=error_context,
+                    error_text=str(api_error)[:2000],
                 )
                 if _pt_waited is not None:
                     agent._throttle_429_total_waited = (

@@ -89,3 +89,65 @@ def test_pace_first_admission_is_free(home, monkeypatch):
 def test_stats_shape(home):
     assert {"paces", "cooldown_waits", "rate_limits_recorded",
             "base_urls_enforced"} <= set(pt.stats().keys())
+
+
+# ── borrowed upstream behaviour (PRs #147130 / #159603 / #14029, MIT) ──────
+
+def test_zh_reset_message_parsed(home):
+    """PR #147130 borrow: Zhipu Beijing-time wall clock inside the message."""
+    pt.record_rate_limit("zai", error_context={
+        "message": "[1310][数据缓存失败，您的限额将在 2099-01-01 00:00:00 重置。]"
+    })
+    payload = json.loads((home / "rate_limits" / "zai.json").read_text(encoding="utf-8"))
+    assert payload["wait"] > 10000  # 2099 is far away — parsed, not defaulted
+
+
+def test_zai_quota_code_fails_fast(home):
+    """PR #159603 borrow: 1308/1310/1313 quota 429s are not waitable."""
+    class Agent:
+        _interrupt_requested = False
+    assert pt.on_rate_limited("zai", agent=Agent(),
+                              error_text='429 {"error": {"code": "1308"}}') is None
+    assert not (home / "rate_limits" / "zai.json").exists()  # nothing recorded
+
+
+def test_zai_1302_waits_longer(home, monkeypatch):
+    """PR #159603 borrow: code 1302 sends no Retry-After — default 30s, not 20s."""
+    calls = {"n": 0}
+
+    def fake_remaining(provider):
+        calls["n"] += 1
+        return 30.0 if calls["n"] == 1 else 0.0
+
+    monkeypatch.setattr(pt, "cooldown_remaining", fake_remaining)
+    monkeypatch.setattr(pt, "_interruptible_sleep", lambda seconds, agent=None: seconds)
+    slept = pt.on_rate_limited("zai", error_text='"code": "1302"')
+    assert slept is not None and 28 <= slept <= 32
+
+
+def test_window_max_skips_long_resets(home, monkeypatch):
+    """PR #147130 idea: resets beyond HERMES_429_WINDOW_MAX are not ridden out."""
+    monkeypatch.setenv("HERMES_429_WINDOW_MAX", "60")
+    assert pt.on_rate_limited("zai", headers={"retry-after": "4000"}) is None
+
+
+def test_format_remaining():
+    assert pt.format_remaining(30) == "30s"
+    assert pt.format_remaining(60) == "1m"
+    assert pt.format_remaining(90) == "1m 30s"
+    assert pt.format_remaining(3600) == "1h"
+
+
+def test_stale_state_file_cleaned_up(home):
+    """PR #14029 borrow: expired-by-a-day state files are deleted on read."""
+    path = home / "rate_limits" / "zai.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"until": time.time() - 2 * 86400}), encoding="utf-8")
+    assert pt.cooldown_remaining("zai") == 0.0
+    assert not path.exists()
+
+
+def test_zai_code_extraction():
+    assert pt._zai_code_from_text('HTTP 400: {"error": {"code": "1302"}}') == "1302"
+    assert pt._zai_code_from_text("[1310][数据缓存失败]") == "1310"
+    assert pt._zai_code_from_text("1300 tokens used") is None  # bare number, no marker
