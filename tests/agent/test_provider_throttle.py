@@ -168,3 +168,26 @@ def test_taxonomy_gated_to_zai_providers(home, monkeypatch):
     # deepseek + "1308" in text → NOT quota fail-fast; waits normally.
     slept = pt.on_rate_limited("deepseek", error_text='"code": "1310"')
     assert slept is not None and 0.3 <= slept <= 0.7
+
+
+def test_pace_loops_until_cooldown_clear(home, monkeypatch):
+    """Review R-A: a shared cooldown longer than HERMES_429_MAX_WAIT must
+    not release the request after one capped nap (retry amplification)."""
+    monkeypatch.setattr(pt, "_interruptible_sleep", lambda seconds, agent=None: seconds)
+    monkeypatch.setattr(pt, "_rpm_cap", lambda provider: 0.0)
+    seq = [1800.0, 900.0, 0.0]  # true reset > 2 passes → loop until clear
+    monkeypatch.setattr(pt, "cooldown_remaining", lambda provider: seq.pop(0))
+    before = pt.stats()["cooldown_waits"]
+    pt.pace_before_request("zai")
+    assert pt.stats()["cooldown_waits"] - before == 2  # slept twice, released only when clear
+
+
+def test_on_rate_limited_budget_covers_true_reset(home, monkeypatch):
+    """Review R-B: the wait budget derives from the TRUE reset (capped by
+    HERMES_429_TOTAL_MAX), not 2×sleep_cap — a 3000s reset rides out fully."""
+    monkeypatch.setenv("HERMES_429_DEFAULT_WAIT", "3000")
+    monkeypatch.setattr(pt, "_interruptible_sleep", lambda seconds, agent=None: seconds)
+    seq = [3000.0, 2100.0, 1200.0, 300.0, 0.0]  # 900s passes burn it down
+    monkeypatch.setattr(pt, "cooldown_remaining", lambda provider: seq.pop(0))
+    slept = pt.on_rate_limited("zai")
+    assert slept is not None and 2900 <= slept <= 3100  # old budget returned ~900

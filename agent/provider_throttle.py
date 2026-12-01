@@ -316,9 +316,12 @@ def pace_before_request(provider: str, agent: Any = None) -> None:
     """
     key = _provider_key(provider)
     try:
-        # Shared 429 cooldown first (cross-session).
+        # Shared 429 cooldown first (cross-session). Loop until it is
+        # actually clear: a single capped nap is not enough when the true
+        # reset exceeds HERMES_429_MAX_WAIT — releasing the request early
+        # would land a guaranteed second 429 (retry amplification).
         remaining = cooldown_remaining(key)
-        if remaining > 0:
+        while remaining > 0:
             wait = min(remaining, _env_float("HERMES_429_MAX_WAIT", _MAX_WAIT))
             logger.info(
                 "provider_throttle: %s cooling down %.0fs (shared 429 state) — waiting",
@@ -327,6 +330,9 @@ def pace_before_request(provider: str, agent: Any = None) -> None:
             with _LOCK:
                 _STATS["cooldown_waits"] += 1
             _interruptible_sleep(wait, agent)
+            if agent is not None and getattr(agent, "_interrupt_requested", False):
+                return
+            remaining = cooldown_remaining(key)
         # Proactive RPM pacing: admission gated on the per-provider
         # last-send stamp; re-check after every nap so concurrent senders
         # queue fairly instead of stampeding when the window reopens.
@@ -454,8 +460,12 @@ def on_rate_limited(
             )
             return None
         sleep_cap = _env_float("HERMES_429_MAX_WAIT", _MAX_WAIT)
-        budget = 2.0 * sleep_cap  # bounded passes; the caller hook owns the
-        # per-retry-loop total budget (HERMES_429_TOTAL_MAX).
+        # The budget must cover the TRUE reset, not an arbitrary 2 passes:
+        # otherwise a long reset returns early, the caller retries into the
+        # still-hot cooldown and burns extra 429 round trips. Bounded by
+        # HERMES_429_TOTAL_MAX (the caller hook enforces the same knob).
+        total_max = _env_float("HERMES_429_TOTAL_MAX", 3600.0)
+        budget = min(total_max, max(2.0 * sleep_cap, true_wait + 60.0))
         logger.info(
             "provider_throttle: %s rate limited (code %s) — true reset %s, waiting (pass cap %.0fs)",
             key, zai_code or "-", format_remaining(true_wait), sleep_cap,
