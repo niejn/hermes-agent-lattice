@@ -5,7 +5,7 @@ Generalizes the Nous-only ``nous_rate_guard`` pattern to all LLM providers
 
 * ``record_rate_limit``  — called right after a 429; parses the TRUE reset
   time from ``x-ratelimit-reset`` / ``Retry-After`` headers (or the error
-  context's ``reset_at``) and persists it UNUNCUT to the shared state file
+  context's ``reset_at``) and persists it UNCUT to the shared state file
   ``$HERMES_HOME/rate_limits/<provider>.json`` so ALL sessions (CLI,
   gateway, cron, auxiliary models) can see the cooldown before spending
   another request on the same hole. The wait cap applies to how long a
@@ -75,6 +75,12 @@ _ZH_RESET_RE = re.compile(
 _ZAI_QUOTA_CODES = frozenset({"1308", "1310", "1313"})
 _ZAI_WAIT_CODES = frozenset({"1302", "1305"})
 _ZAI_WAIT_DEFAULT_S = 30.0
+# The 13xx taxonomy is a Z.AI/bigmodel convention (PR #159603 gates it on
+# Z.AI too): other providers whose error text happens to contain a matching
+# "code" must NOT be classified by it.
+_ZAI_TAXONOMY_PROVIDERS = frozenset(
+    {"zai", "z_ai", "zhipu", "bigmodel", "glm", "zai-coding", "z_ai_coding"}
+)
 # Providers whose pools may legitimately span multiple endpoints, or that
 # ship a dedicated guard: credential-endpoint enforcement never applies.
 _ENFORCE_EXCLUDED = frozenset({"unknown", "custom", "nous"})
@@ -108,9 +114,12 @@ def _state_path(provider: str) -> str:
 def _atomic_write_json(path: str, payload: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
-    os.replace(tmp, path)
+    # Serialised: two threads recording 429s concurrently share this tmp
+    # path (per-pid), and interleaved writes would corrupt it.
+    with _LOCK:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp, path)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -418,7 +427,9 @@ def on_rate_limited(
         # PR #159603 borrow: Z.AI/bigmodel 13xx taxonomy. Quota/fair-use
         # 429s are not waitable — waiting does not refill a quota.
         text = error_text or _context_text(error_context)
-        zai_code = _zai_code_from_text(text)
+        zai_code = (
+            _zai_code_from_text(text) if key in _ZAI_TAXONOMY_PROVIDERS else None
+        )
         if zai_code in _ZAI_QUOTA_CODES:
             logger.info(
                 "provider_throttle: %s quota 429 (code %s) — not waitable, failing fast",

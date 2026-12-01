@@ -151,3 +151,14 @@ def test_zai_code_extraction():
     assert pt._zai_code_from_text('HTTP 400: {"error": {"code": "1302"}}') == "1302"
     assert pt._zai_code_from_text("[1310][数据缓存失败]") == "1310"
     assert pt._zai_code_from_text("1300 tokens used") is None  # bare number, no marker
+
+
+def test_taxonomy_gated_to_zai_providers(home, monkeypatch):
+    """Review R1: a non-Z.AI provider whose error text happens to contain a
+    matching "code" must not be classified by the 13xx taxonomy."""
+    monkeypatch.setenv("HERMES_429_DEFAULT_WAIT", "0.5")
+    monkeypatch.setattr(pt, "_interruptible_sleep", lambda seconds, agent=None: seconds)
+    monkeypatch.setattr(pt, "cooldown_remaining", lambda provider: 0.0)
+    # deepseek + "1308" in text → NOT quota fail-fast; waits normally.
+    slept = pt.on_rate_limited("deepseek", error_text='"code": "1310"')
+    assert slept is not None and 0.3 <= slept <= 0.7
