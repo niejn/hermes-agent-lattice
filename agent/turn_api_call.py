@@ -294,3 +294,26 @@ def nous_rate_limit_guard(
         except Exception:
             pass  # Never let rate guard break the agent loop
     return _verdict("fallthrough")
+
+
+def provider_throttle_guard(
+    agent: Any, *, _retry: Any, api_messages: Any, messages: Any, conversation_history: Any,
+    active_system_prompt: Any, retry_count: Any, compression_attempts: Any, api_call_count: Any,
+) -> NousRateGuardVerdict:
+    """Proactive pacing + shared 429 cooldown for every non-Nous provider (generalizes
+    ``nous_rate_limit_guard``): wait out any cross-session cooldown recorded by
+    ``agent.provider_throttle`` and keep the request rate under ``HERMES_RATE_RPM[_<PROVIDER>]``.
+    Never breaks the agent loop; user interrupts fall through to the normal flow."""
+    def _verdict(action: str) -> NousRateGuardVerdict:
+        return NousRateGuardVerdict(
+            action=action, active_system_prompt=active_system_prompt, retry_count=retry_count,
+            compression_attempts=compression_attempts,
+        )
+
+    if getattr(agent, "provider", "") != "nous":
+        try:
+            from agent.provider_throttle import pace_before_request
+            pace_before_request(getattr(agent, "provider", "") or "", agent)
+        except Exception:
+            pass  # Never let the throttle guard break the agent loop
+    return _verdict("fallthrough")

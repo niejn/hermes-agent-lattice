@@ -150,6 +150,34 @@ def handle_api_error(
     if _recovered:
         return _verdict("continue")
 
+    # ── 429 wait-and-resume (all providers) — agent.provider_throttle ──
+    # A rate limit must never burn the turn: record the cooldown to the
+    # shared cross-session state, wait it out (interruptible), and return
+    # "continue" WITHOUT consuming a retry (``retry_count += 1`` below is
+    # skipped). Nous has its own dedicated guard earlier in the loop.
+    if (
+        classified.reason in (FailoverReason.rate_limit, FailoverReason.upstream_rate_limit)
+        and getattr(agent, "provider", "") != "nous"
+    ):
+        try:
+            import os as _pt_os
+            _pt_total_cap = float(_pt_os.environ.get("HERMES_429_TOTAL_MAX", "") or 3600.0)
+            if getattr(agent, "_throttle_429_total_waited", 0.0) < _pt_total_cap:
+                from agent.provider_throttle import on_rate_limited as _pt_on_rate_limited
+                _pt_err_resp = getattr(api_error, "response", None)
+                _pt_hdrs = getattr(_pt_err_resp, "headers", None) if _pt_err_resp else None
+                _pt_waited = _pt_on_rate_limited(
+                    getattr(agent, "provider", "") or "", agent=agent,
+                    headers=_pt_hdrs, error_context=error_context,
+                )
+                if _pt_waited is not None:
+                    agent._throttle_429_total_waited = (
+                        getattr(agent, "_throttle_429_total_waited", 0.0) + float(_pt_waited)
+                    )
+                    return _verdict("continue")
+        except Exception:
+            pass  # Never let the throttle guard break the agent loop
+
     retry_count += 1
     elapsed_time = time.time() - api_start_time
     # Liveness/watchdog label only (never shown in chat), so the classifier's
