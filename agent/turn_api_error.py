@@ -155,8 +155,13 @@ def handle_api_error(
     # shared cross-session state, wait it out (interruptible), and return
     # "continue" WITHOUT consuming a retry (``retry_count += 1`` below is
     # skipped). Nous has its own dedicated guard earlier in the loop.
+    # NOTE: only the provider's OWN rate limit is intercepted here —
+    # ``upstream_rate_limit`` (an aggregator's upstream being full) is
+    # intentional "deferring to the fallback chain" (see
+    # recover_with_credential_pool); waiting it out on the same upstream
+    # would change the fallback semantics.
     if (
-        classified.reason in (FailoverReason.rate_limit, FailoverReason.upstream_rate_limit)
+        classified.reason == FailoverReason.rate_limit
         and getattr(agent, "provider", "") != "nous"
     ):
         try:

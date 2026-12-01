@@ -1778,6 +1778,11 @@ def _run_conversation_turn(
         s.api_start_time, s.retry_count, s.max_retries = time.time(), 0, agent._api_max_retries
         s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
         s.api_request_id = agent._current_api_request_id = f"{s.turn_id}:api:{s.api_call_count}"
+        # provider_throttle: per-API-call cumulative 429-wait budget (the
+        # agent instance is cached across turns by the gateway — never
+        # carry the counter over, or the guard permanently disables for
+        # the session).
+        agent._throttle_429_total_waited = 0.0
 
         early_result = _run_api_retry_loop(agent, s)
         if early_result is not None:

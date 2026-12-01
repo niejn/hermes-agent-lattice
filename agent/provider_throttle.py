@@ -3,23 +3,36 @@
 Generalizes the Nous-only ``nous_rate_guard`` pattern to all LLM providers
 (zai/GLM, deepseek, kimi, custom endpoints, ...):
 
-* ``record_rate_limit``  — called right after a 429; parses the reset time
-  from ``x-ratelimit-reset`` / ``Retry-After`` headers (or the error
-  context's ``reset_at``) and writes it to a shared state file
+* ``record_rate_limit``  — called right after a 429; parses the TRUE reset
+  time from ``x-ratelimit-reset`` / ``Retry-After`` headers (or the error
+  context's ``reset_at``) and persists it UNUNCUT to the shared state file
   ``$HERMES_HOME/rate_limits/<provider>.json`` so ALL sessions (CLI,
   gateway, cron, auxiliary models) can see the cooldown before spending
-  another request on the same hole.
-* ``wait_out_cooldown``  — sleep until the shared cooldown expires (in
-  small interruptible slices), bounded by ``HERMES_429_MAX_WAIT``.
+  another request on the same hole. The wait cap applies to how long a
+  caller naps per pass, never to the recorded truth — capping the record
+  would guarantee a second 429 against an already-limited provider (the
+  exact retry amplification ``nous_rate_guard`` exists to prevent).
+* ``on_rate_limited``  — sleep out the cooldown in cap-sized interruptible
+  passes; returns the seconds actually waited (``None`` on interrupt).
 * ``pace_before_request`` — proactive pacing: if ``HERMES_RATE_RPM`` (or
-  ``HERMES_RATE_RPM_<PROVIDER>``) is set, sleep just enough to keep the
+  ``HERMES_RATE_RPM_<PROVIDER>``) is set, gate admission to keep the
   request rate under the cap, so the provider never has to send a 429.
+  Pacing sleeps happen OUTSIDE the lock so other providers never block
+  behind them (no cross-provider head-of-line blocking).
+* ``credential_base_url_override`` — credential-endpoint enforcement: if
+  every pool entry of a provider carries the same ``base_url``, every
+  client for that provider must use it. A stale or foreign base_url (a
+  relay the provider has no relationship with) makes each call fail with
+  ``400 Invalid model name ... for your key`` — non-retryable.
 
 Env knobs:
   HERMES_RATE_RPM_<PROVIDER>   e.g. HERMES_RATE_RPM_ZAI=10  (0/absent = off)
   HERMES_RATE_RPM              global fallback cap for all providers
   HERMES_429_DEFAULT_WAIT      wait when no reset header (default 20s)
-  HERMES_429_MAX_WAIT          single-wait cap (default 900s)
+  HERMES_429_MAX_WAIT          single sleep pass cap (default 900s)
+  HERMES_429_TOTAL_MAX         total wait budget per retry loop (default
+                               3600s; enforced by the caller hook)
+  HERMES_429_WAIT=0            escape hatch: disables auto-wait entirely
 
 Nothing here raises: the call path must never fail because of the guard.
 """
@@ -42,6 +55,16 @@ _AUTH_BASE_CACHE: dict[str, tuple[float, Optional[str]]] = {}
 _DEFAULT_WAIT = 20.0
 _MAX_WAIT = 900.0
 _SLEEP_SLICE = 2.0
+# Providers whose pools may legitimately span multiple endpoints, or that
+# ship a dedicated guard: credential-endpoint enforcement never applies.
+_ENFORCE_EXCLUDED = frozenset({"unknown", "custom", "nous"})
+_STATS: dict[str, int] = {
+    "paces": 0,
+    "cooldown_waits": 0,
+    "rate_limits_recorded": 0,
+    "base_urls_enforced": 0,
+    "wait_seconds": 0,
+}
 
 
 def _provider_key(provider: str) -> str:
@@ -125,19 +148,25 @@ def _parse_reset_seconds(
     return None
 
 
+def stats() -> dict[str, int]:
+    """In-process counters (mirrors ``nous_rate_guard.stats``)."""
+    with _LOCK:
+        return dict(_STATS)
+
+
 def record_rate_limit(
     provider: str,
     headers: Optional[Mapping[str, Any]] = None,
     error_context: Optional[Mapping[str, Any]] = None,
 ) -> float:
-    """Record a 429 for this provider and return the wait applied (seconds).
+    """Record a 429 for this provider and return its TRUE reset wait.
 
-    Writes the shared state file; never raises.
+    The shared state file persists the true reset uncut; the sleep cap
+    applies to napping, never to the record. Never raises.
     """
     wait = _parse_reset_seconds(headers, error_context)
     if wait is None:
         wait = _env_float("HERMES_429_DEFAULT_WAIT", _DEFAULT_WAIT)
-    wait = min(wait, _env_float("HERMES_429_MAX_WAIT", _MAX_WAIT))
     payload = {
         "provider": _provider_key(provider),
         "until": time.time() + wait,
@@ -146,6 +175,8 @@ def record_rate_limit(
     }
     try:
         _atomic_write_json(_state_path(provider), payload)
+        with _LOCK:
+            _STATS["rate_limits_recorded"] += 1
     except Exception:
         logger.warning(
             "provider_throttle: could not persist rate limit state to %s",
@@ -181,10 +212,12 @@ def _interruptible_sleep(seconds: float, agent: Any = None) -> float:
 
 def pace_before_request(provider: str, agent: Any = None) -> None:
     """Called before every model request: proactive RPM pacing + shared
-    429 cooldown. Never raises; sleeps at most ``HERMES_429_MAX_WAIT``.
+    429 cooldown. Never raises; sleeps strictly OUTSIDE the lock (a pacing
+    nap must not block other providers or credential reads), and the RPM
+    gate is interruptible.
     """
+    key = _provider_key(provider)
     try:
-        key = _provider_key(provider)
         # Shared 429 cooldown first (cross-session).
         remaining = cooldown_remaining(key)
         if remaining > 0:
@@ -193,19 +226,27 @@ def pace_before_request(provider: str, agent: Any = None) -> None:
                 "provider_throttle: %s cooling down %.0fs (shared 429 state) — waiting",
                 key, remaining,
             )
+            with _LOCK:
+                _STATS["cooldown_waits"] += 1
             _interruptible_sleep(wait, agent)
-        # Proactive RPM pacing.
+        # Proactive RPM pacing: admission gated on the per-provider
+        # last-send stamp; re-check after every nap so concurrent senders
+        # queue fairly instead of stampeding when the window reopens.
         rpm = _rpm_cap(key)
         if rpm > 0:
             min_interval = 60.0 / rpm
-            with _LOCK:
-                last = _LAST_REQUEST.get(key)
-                now = time.monotonic()
-                if last is not None:
-                    delta = now - last
-                    if delta < min_interval:
-                        time.sleep(min_interval - delta)
-                _LAST_REQUEST[key] = time.monotonic()
+            while True:
+                with _LOCK:
+                    last = _LAST_REQUEST.get(key)
+                    now = time.monotonic()
+                    if last is None or now - last >= min_interval:
+                        _LAST_REQUEST[key] = now
+                        _STATS["paces"] += 1
+                        return
+                    wait_s = min_interval - (now - last)
+                _interruptible_sleep(wait_s, agent)
+                if agent is not None and getattr(agent, "_interrupt_requested", False):
+                    return
     except Exception:
         logger.debug("provider_throttle: pace error ignored", exc_info=True)
 
@@ -262,6 +303,8 @@ def credential_base_url_override(provider: str, current_base_url: Any) -> Option
         return None
     if str(current_base_url or "").strip() == cred_base:
         return None
+    with _LOCK:
+        _STATS["base_urls_enforced"] += 1
     return cred_base
 
 
@@ -281,23 +324,36 @@ def on_rate_limited(
         if os.environ.get("HERMES_429_WAIT", "1").strip().lower() in {"0", "false", "off"}:
             return None
         key = _provider_key(provider)
-        wait = record_rate_limit(key, headers=headers, error_context=error_context)
+        true_wait = record_rate_limit(key, headers=headers, error_context=error_context)
+        sleep_cap = _env_float("HERMES_429_MAX_WAIT", _MAX_WAIT)
+        budget = 2.0 * sleep_cap  # bounded passes; the caller hook owns the
+        # per-retry-loop total budget (HERMES_429_TOTAL_MAX).
         logger.info(
-            "provider_throttle: %s rate limited — waiting %.0fs before retry",
-            key, wait,
+            "provider_throttle: %s rate limited — true reset %.0fs, waiting (pass cap %.0fs)",
+            key, true_wait, sleep_cap,
         )
         if agent is not None:
             try:
                 agent._buffer_status(
-                    f"⏳ Provider rate limited ({key}) — waiting {wait:.0f}s, "
-                    "will retry automatically..."
+                    f"⏳ Provider rate limited ({key}) — waiting up to "
+                    f"{min(true_wait, sleep_cap):.0f}s, will retry automatically..."
                 )
             except Exception:
                 pass
-        slept = _interruptible_sleep(wait, agent)
-        if agent is not None and getattr(agent, "_interrupt_requested", False):
-            return None
-        return slept
+        slept_total = 0.0
+        while slept_total < budget:
+            remaining = cooldown_remaining(key)
+            if remaining <= 0:
+                break
+            slept = _interruptible_sleep(min(remaining, sleep_cap), agent)
+            slept_total += slept
+            with _LOCK:
+                _STATS["wait_seconds"] += int(slept)
+            if agent is not None and getattr(agent, "_interrupt_requested", False):
+                return None
+            if slept <= 0:
+                break
+        return slept_total if slept_total > 0 else None
     except Exception:
         logger.debug("provider_throttle: on_rate_limited error ignored", exc_info=True)
         return None
