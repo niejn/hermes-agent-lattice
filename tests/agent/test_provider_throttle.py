@@ -158,7 +158,13 @@ def test_taxonomy_gated_to_zai_providers(home, monkeypatch):
     matching "code" must not be classified by the 13xx taxonomy."""
     monkeypatch.setenv("HERMES_429_DEFAULT_WAIT", "0.5")
     monkeypatch.setattr(pt, "_interruptible_sleep", lambda seconds, agent=None: seconds)
-    monkeypatch.setattr(pt, "cooldown_remaining", lambda provider: 0.0)
+    calls = {"n": 0}
+
+    def fake_remaining(provider):
+        calls["n"] += 1
+        return 0.5 if calls["n"] == 1 else 0.0
+
+    monkeypatch.setattr(pt, "cooldown_remaining", fake_remaining)
     # deepseek + "1308" in text → NOT quota fail-fast; waits normally.
     slept = pt.on_rate_limited("deepseek", error_text='"code": "1310"')
     assert slept is not None and 0.3 <= slept <= 0.7
