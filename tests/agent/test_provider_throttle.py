@@ -18,6 +18,7 @@ def home(tmp_path, monkeypatch):
     home = tmp_path / "hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROVIDER_THROTTLE_ENABLED", "1")
     monkeypatch.setattr(pt, "_AUTH_BASE_CACHE", {})
     monkeypatch.setattr(pt, "_LAST_REQUEST", {})
     monkeypatch.setattr(pt, "_STATS", dict(pt._STATS))
@@ -191,3 +192,16 @@ def test_on_rate_limited_budget_covers_true_reset(home, monkeypatch):
     monkeypatch.setattr(pt, "cooldown_remaining", lambda provider: seq.pop(0))
     slept = pt.on_rate_limited("zai")
     assert slept is not None and 2900 <= slept <= 3100  # old budget returned ~900
+
+
+def test_throttle_disabled_by_default(home, monkeypatch):
+    """When HERMES_PROVIDER_THROTTLE_ENABLED is not set, throttle features are no-ops."""
+    monkeypatch.delenv("HERMES_PROVIDER_THROTTLE_ENABLED", raising=False)
+    assert pt.is_throttle_enabled() is False
+    assert pt.record_rate_limit("zai") == 0.0
+    assert pt.cooldown_remaining("zai") == 0.0
+    assert pt.on_rate_limited("zai") is None
+    before_paces = pt.stats()["paces"]
+    pt.pace_before_request("zai")
+    assert pt.stats()["paces"] == before_paces
+

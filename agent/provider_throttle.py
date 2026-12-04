@@ -224,6 +224,14 @@ def stats() -> dict[str, int]:
         return dict(_STATS)
 
 
+def is_throttle_enabled() -> bool:
+    """Master switch for provider throttle (proactive pacing + 429 wait-and-resume).
+    Disabled by default per user directive. Set HERMES_PROVIDER_THROTTLE_ENABLED=1 to enable."""
+    return os.environ.get("HERMES_PROVIDER_THROTTLE_ENABLED", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
 def record_rate_limit(
     provider: str,
     headers: Optional[Mapping[str, Any]] = None,
@@ -235,6 +243,8 @@ def record_rate_limit(
     The shared state file persists the true reset uncut; the sleep cap
     applies to napping, never to the record. Never raises.
     """
+    if not is_throttle_enabled():
+        return 0.0
     wait = _parse_reset_seconds(headers, error_context)
     if wait is None:
         wait = default_wait if default_wait is not None else _env_float(
@@ -266,6 +276,8 @@ def cooldown_remaining(provider: str) -> float:
     read (borrowed from PR #14029) so `rate_limits/` does not accumulate
     garbage forever.
     """
+    if not is_throttle_enabled():
+        return 0.0
     path = _state_path(provider)
     try:
         with open(path, encoding="utf-8") as fh:
@@ -314,6 +326,8 @@ def pace_before_request(provider: str, agent: Any = None) -> None:
     nap must not block other providers or credential reads), and the RPM
     gate is interruptible.
     """
+    if not is_throttle_enabled():
+        return
     key = _provider_key(provider)
     try:
         # Shared 429 cooldown first (cross-session). Loop until it is
@@ -427,6 +441,8 @@ def on_rate_limited(
     recovery path.
     """
     try:
+        if not is_throttle_enabled():
+            return None
         if os.environ.get("HERMES_429_WAIT", "1").strip().lower() in {"0", "false", "off"}:
             return None
         key = _provider_key(provider)

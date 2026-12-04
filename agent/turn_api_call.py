@@ -312,8 +312,9 @@ def provider_throttle_guard(
 
     if getattr(agent, "provider", "") != "nous":
         try:
-            from agent.provider_throttle import pace_before_request
-            pace_before_request(getattr(agent, "provider", "") or "", agent)
+            from agent.provider_throttle import is_throttle_enabled, pace_before_request
+            if is_throttle_enabled():
+                pace_before_request(getattr(agent, "provider", "") or "", agent)
         except Exception:
             pass  # Never let the throttle guard break the agent loop
     return _verdict("fallthrough")

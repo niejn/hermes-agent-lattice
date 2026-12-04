@@ -165,22 +165,24 @@ def handle_api_error(
         and getattr(agent, "provider", "") != "nous"
     ):
         try:
-            import os as _pt_os
-            _pt_total_cap = float(_pt_os.environ.get("HERMES_429_TOTAL_MAX", "") or 3600.0)
-            if getattr(agent, "_throttle_429_total_waited", 0.0) < _pt_total_cap:
-                from agent.provider_throttle import on_rate_limited as _pt_on_rate_limited
-                _pt_err_resp = getattr(api_error, "response", None)
-                _pt_hdrs = getattr(_pt_err_resp, "headers", None) if _pt_err_resp else None
-                _pt_waited = _pt_on_rate_limited(
-                    getattr(agent, "provider", "") or "", agent=agent,
-                    headers=_pt_hdrs, error_context=error_context,
-                    error_text=str(api_error)[:2000],
-                )
-                if _pt_waited is not None:
-                    agent._throttle_429_total_waited = (
-                        getattr(agent, "_throttle_429_total_waited", 0.0) + float(_pt_waited)
+            from agent.provider_throttle import is_throttle_enabled
+            if is_throttle_enabled():
+                import os as _pt_os
+                _pt_total_cap = float(_pt_os.environ.get("HERMES_429_TOTAL_MAX", "") or 3600.0)
+                if getattr(agent, "_throttle_429_total_waited", 0.0) < _pt_total_cap:
+                    from agent.provider_throttle import on_rate_limited as _pt_on_rate_limited
+                    _pt_err_resp = getattr(api_error, "response", None)
+                    _pt_hdrs = getattr(_pt_err_resp, "headers", None) if _pt_err_resp else None
+                    _pt_waited = _pt_on_rate_limited(
+                        getattr(agent, "provider", "") or "", agent=agent,
+                        headers=_pt_hdrs, error_context=error_context,
+                        error_text=str(api_error)[:2000],
                     )
-                    return _verdict("continue")
+                    if _pt_waited is not None:
+                        agent._throttle_429_total_waited = (
+                            getattr(agent, "_throttle_429_total_waited", 0.0) + float(_pt_waited)
+                        )
+                        return _verdict("continue")
         except Exception:
             pass  # Never let the throttle guard break the agent loop
 
