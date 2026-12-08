@@ -2857,6 +2857,54 @@ def _env_key_var_candidates(env_vars: list[str], entries: list[PooledCredential]
     return names
 
 
+# Providers already warned about a manual row shadowing an env-seeded row, once per process.
+_MANUAL_SHADOW_WARNED: set[str] = set()
+
+
+def _warn_manual_shadow_once(provider: str, entries: list[PooledCredential]) -> None:
+    """WARN once per process when a manual row outranks an env-seeded row of the same provider.
+
+    Manual rows keep the priority they were added at (``hermes auth add`` into an empty
+    pool lands at 0) and ``_normalize_pool_priorities`` re-ranks only anthropic, so a
+    ``source: "manual"`` row added before ``.env`` was configured is tried first forever:
+    rotation sorts by ``(leases, priority)``, the manual token absorbs every request, and
+    the ``env:VAR`` row never gets a turn.  The user edits ``.env``, sees nothing change,
+    and blames the new key — the 2026-12 zai incident (manual row holding a revoked key at
+    priority 0 401'd for days while a fresh ``GLM_API_KEY`` sat unused at priority 1).
+    Same-key shadows warn too: two sources for one provider fork on the next ``.env``
+    edit, which is exactly the state that produced the incident.
+    """
+    if provider in _MANUAL_SHADOW_WARNED:
+        return
+    manual_rows = [e for e in entries if _is_manual_source(e.source)]
+    env_rows = [e for e in entries if e.source.startswith("env:")]
+    if not manual_rows or not env_rows:
+        return
+    top_manual = min(manual_rows, key=lambda e: e.priority)
+    top_env = min(env_rows, key=lambda e: e.priority)
+    if top_manual.priority >= top_env.priority:
+        return
+    _MANUAL_SHADOW_WARNED.add(provider)
+    if top_manual.last_error_code in (401, 403) or top_manual.last_status in (STATUS_EXHAUSTED, STATUS_DEAD):
+        health = f" (last error: HTTP {top_manual.last_error_code or top_manual.last_error_reason or top_manual.last_status})"
+    else:
+        health = ""
+    logger.warning(
+        "credential_pool.%s: manual entry '%s' (priority %d, id=%s)%s outranks %s (priority %d) — "
+        "rotation tries the manual row first, so edits to .env are NEVER used until it is removed: "
+        "hermes auth remove %s %s",
+        provider,
+        top_manual.label or top_manual.id,
+        top_manual.priority,
+        top_manual.id,
+        health,
+        top_env.source,
+        top_env.priority,
+        provider,
+        top_manual.id,
+    )
+
+
 def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool, set[str]]:
     seed = _Seeder(provider, entries)
     # A profile that seeds its own rows may exchange the raw env token for a runtime one; the
@@ -3032,6 +3080,8 @@ def load_pool(provider: str) -> CredentialPool:
                 entries, singleton_sources | env_sources, prune_env_sources=False,
             )
         changed |= _normalize_pool_priorities(provider, entries)
+        # After re-ranking so the warning reflects the order rotation will actually use.
+        _warn_manual_shadow_once(provider, entries)
 
     pool = CredentialPool(provider, entries)
     pool._persisted_token_pairs = auth_mod._token_pairs_by_id(raw_entries)
